@@ -15,6 +15,22 @@ public interface IUdpTransportCallbacks
     void OnConnected(UdpConnectionContext ctx);
 
     /// <summary>
+    /// Optionally authenticates and/or decrypts an inbound payload in place before the transport commits
+    /// replay-window state, address migration, or idle-timeout refreshes.
+    /// Returns <see langword="true"/> by default, treating the full payload as authenticated.
+    /// </summary>
+    /// <param name="ctx">Session context for the receiving peer (carries the current endpoint prior to migration).</param>
+    /// <param name="payload">Mutable inbound payload slice inside the pinned datagram slot.</param>
+    /// <param name="mode">Delivery mode indicated by the incoming datagram header.</param>
+    /// <param name="authenticatedLength">Number of authenticated payload bytes to expose in <see cref="OnFrame"/>.</param>
+    /// <returns><see langword="true"/> to commit transport state and invoke <see cref="OnFrame"/>; <see langword="false"/> to drop without mutating session state.</returns>
+    bool TryAuthenticateFrame(UdpConnectionContext ctx, Span<byte> payload, UdpDeliveryMode mode, out int authenticatedLength)
+    {
+        authenticatedLength = payload.Length;
+        return true;
+    }
+
+    /// <summary>
     /// Invoked synchronously for each accepted inbound data datagram.
     /// Ownership of <paramref name="lease"/> transfers to the callee, which must dispose it once finished.
     /// </summary>

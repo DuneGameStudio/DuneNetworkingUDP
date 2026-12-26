@@ -26,7 +26,8 @@ public sealed class UdpServerListener : IAsyncDisposable
 
     private readonly Socket[] _sockets;
     private readonly Task[] _receiveLoops;
-    private int _stopped;
+    private readonly Lock _stopLock = new();
+    private Task? _stopCoreTask;
 
     internal UdpServerListener(
         UdpNetworkHost host,
@@ -119,13 +120,20 @@ public sealed class UdpServerListener : IAsyncDisposable
     public int SocketCount => _sockets.Length;
 
     /// <summary>Stops all receive loops and disposes every bound socket cleanly.</summary>
-    public async ValueTask StopAsync()
+    public ValueTask StopAsync()
     {
-        if (Interlocked.Exchange(ref _stopped, 1) != 0)
+        Task core;
+        using (_stopLock.EnterScope())
         {
-            return;
+            _stopCoreTask ??= StopCoreAsync();
+            core = _stopCoreTask;
         }
 
+        return new ValueTask(core);
+    }
+
+    private async Task StopCoreAsync()
+    {
         await _cts.CancelAsync().ConfigureAwait(false);
         for (int i = 0; i < _sockets.Length; i++)
         {
@@ -221,6 +229,7 @@ public sealed class UdpServerListener : IAsyncDisposable
                                 // Cold-path recovery: if the pool recovered while waiting in fallbackScratch, copy this datagram into a fresh slot.
                                 if (!_slabPool.TryRent(out deliverySlot, out deliveryToken) || deliverySlot is null)
                                 {
+                                    _host.RecordPoolExhaustedDrop();
                                     break;
                                 }
 
@@ -309,7 +318,7 @@ public sealed class UdpServerListener : IAsyncDisposable
                 gen,
                 socket,
                 recvAddress,
-                _options.AllowAddressMigration,
+                _options.AllowHeartbeatMigration,
                 nowTicks,
                 UdpSocketFactory.NormalizeEndPoint,
                 out ulong verifiedSessionId,

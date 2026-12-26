@@ -335,6 +335,7 @@ public sealed class UdpAdversarialAndEdgeCaseTests
         {
             RequireHandshakeCookie = false,
             AllowAddressMigration = true,
+            AllowHeartbeatMigration = true,
         }, serverCb);
         await using UdpServerListener listener = server.StartListener(new IPEndPoint(IPAddress.Loopback, 0));
 

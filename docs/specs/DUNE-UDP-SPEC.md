@@ -135,6 +135,11 @@ public readonly struct UdpConnectionContext
 public interface IUdpTransportCallbacks
 {
     void OnConnected(UdpConnectionContext ctx);
+    bool TryAuthenticateFrame(UdpConnectionContext ctx, Span<byte> payload, UdpDeliveryMode mode, out int authenticatedLength)
+    {
+        authenticatedLength = payload.Length;
+        return true;
+    }
     void OnFrame(UdpConnectionContext ctx, UdpFrameLease lease, UdpDeliveryMode mode);
     void OnDisconnected(UdpConnectionContext ctx, UdpDisconnectReason reason);
 }
@@ -149,6 +154,7 @@ public sealed class UdpNetworkHost : IAsyncDisposable
 
     public int ActiveConnectionCount { get; }
     public int MaxPayloadBytes { get; }
+    public long PoolExhaustedDrops { get; }
 
     public UdpServerListener StartListener(IPEndPoint bindEndPoint, UdpListenerOptions? listenerOptions = null);
 
@@ -227,7 +233,7 @@ Every UDP datagram stays within `MaxDatagramBytes` (default **`1,200 B`**, safe 
   2. Server computes `HMAC-SHA256(secret, RemoteAddressBytes || TimeBucket || ClientNonce || NegotiatedMaxPayload)` into a `stackalloc byte[32]` (`0 B` alloc), truncates to 16 B, and replies with `0x02 CookieChallenge` (`43 B`).
   3. Client switches its retry payload to `0x03 HelloWithCookie` (`43 B`).
   4. Server validates `TimeBucket ∈ {current, current - 1}` and compares the 16-byte tag with `CryptographicOperations.FixedTimeEquals`.
-  5. **Idempotent Retry Deduplication:** If `0x04 Accept` was dropped on the wire and the client retries `HelloWithCookie`, the server checks a fixed-capacity 4-way set-associative accept cache (256–4,096 entries scaling with `MaxConnections`) keyed by `(RemoteAddressBytes, ClientNonce)` in O(1) and re-sends `0x04 Accept` with the existing `SessionId` rather than allocating a duplicate slot.
+  5. **Idempotent Retry Deduplication:** If `0x04 Accept` was dropped on the wire and the client retries `HelloWithCookie`, the server checks a fixed-capacity 4-way set-associative accept cache (`RecentAcceptRing`, clamped to `256..4,096` entries scaling with `MaxConnections`) keyed by `(RemoteAddressBytes, ClientNonce)` in O(1) and re-sends `0x04 Accept` with the existing `SessionId` rather than allocating a duplicate slot.
   6. Otherwise the server generates a cryptographically random non-zero 64-bit `SessionId` (`RandomNumberGenerator.Fill` into `stackalloc byte[8]`), activates a `UdpSessionSlot`, fires `OnConnected`, and sends `0x04 Accept`.
   7. **Capacity Handling:** If all `MaxConnections` slots are occupied, the server drops `HelloWithCookie` (or optionally rejects) and the client times out cleanly with `TimedOut = true` / `CapacityExceeded`.
 - **1-RTT Fast LAN Mode (`RequireHandshakeCookie = false`):**
@@ -282,8 +288,9 @@ flowchart TD
 - **Lock-Free `SocketAddress` + Copy-on-Migrate Roaming:**
   - `UdpSessionSlot` stores `_remoteAddress` and `_boundSocket` published via `Volatile.Write`.
   - Steady-state receives compare `recvAddr.Buffer.Span[..recvAddr.Size]` against `_remoteAddress.Buffer.Span[.._remoteAddress.Size]` with `0 B` allocation.
-  - When `AllowAddressMigration == true` and a valid `Data*` (passing `NegotiatedMaxPayload` + `ReplayWindow64` checks) or valid `Heartbeat` (`Seq ∈ {0, 1}`) arrives from a new `(IP, port)`, the slot allocates one new `SocketAddress` copy (cold path), updates `_cachedRemoteEndPoint`, updates `_boundSocket` if the packet landed on another `SO_REUSEPORT` socket, and publishes via `Volatile.Write`.
-  - *Security note:* Unauthenticated UDP address migration relies on secrecy of the 64-bit `SessionId` and monotonic sequence/replay filtering. Applications exposed to on-path observers that require strict source-IP pinning should set `AllowAddressMigration = false` (or combine with upper-layer AEAD payload authentication). `Disconnect` (`0x08`) never migrates and always requires the current peer address.
+  - Address migration is **server-only** (client sessions stay pinned to their dialed endpoint). When `AllowAddressMigration == true` and a valid `Data*` (passing `NegotiatedMaxPayload`, `ReplayWindow64` on a local copy, and `TryAuthenticateFrame` checks) arrives from a new `(IP, port)`, the slot allocates one new `SocketAddress` copy (cold path), updates `_cachedRemoteEndPoint`, updates `_boundSocket` if the packet landed on another `SO_REUSEPORT` socket, and publishes via `Volatile.Write`.
+  - Unauthenticated `Heartbeat` packets (`13 B`, `Seq ∈ {0, 1}`) do **not** migrate by default (`AllowHeartbeatMigration = false`).
+  - *Security note:* Unauthenticated UDP address migration relies on secrecy of the 64-bit `SessionId` and monotonic sequence/replay filtering. Implement `IUdpTransportCallbacks.TryAuthenticateFrame` to authenticate/decrypt payloads in place before replay-window, migration, or idle-timeout state commits — or set `AllowAddressMigration = false` when strict source-IP pinning is required. `Disconnect` (`0x08`) never migrates and always requires the current peer address.
 
 ### 4.3 Sequential Per-Connection Callback Gate (Safe Across Multi-Socket & Re-Entrancy)
 Unlike TCP (where one socket belongs to one connection), a UDP server can receive packets from the same session on different threads (during address migration or multi-socket dispatch), and `Disconnect()` or `UdpTimeoutReaper` can trigger from any thread.
@@ -331,14 +338,16 @@ Each `UdpSessionSlot` enforces **strictly sequential, non-nested** delivery (`On
 | `MaxDatagramSlots` | `max(32, MaxConnections * 4)` | Nullable derived default; hard cap on in-flight pooled receive slots (`>= 16`) |
 | `RequireHandshakeCookie` | `true` | Stateless HMAC-SHA256 anti-amplification (`false` = fast 1-RTT LAN mode) |
 | `CookieRotationInterval` | `30 s` | Time-bucket width for stateless HMAC cookie validation (`>= 5 s`) |
-| `AllowAddressMigration` | `true` | Roaming IP/port updates for active `SessionId` |
-| `HandshakeRetryInterval` | `250 ms` | Client `Hello` / `HelloWithCookie` retry cadence (`>= 20 ms`) |
-| `ReaperInterval` | `500 ms` | Shared timer interval (`TimeSpan.Zero` disables reaping & heartbeats) |
+| `AllowAddressMigration` | `true` | Server-only roaming IP/port updates for active `SessionId` on authenticated `Data*` packets (clients remain pinned) |
+| `AllowHeartbeatMigration` | `false` | When `true`, allows unauthenticated 13 B `Heartbeat` packets to migrate server sessions |
+| `OnDatagramPoolExhausted` | `null` | Optional callback invoked when an inbound `Data*` datagram is dropped due to `DatagramSlabPool` exhaustion |
+| `HandshakeRetryInterval` | `250 ms` | Client `Hello` / `HelloWithCookie` retry cadence (`>= 20 ms`); resets stale `cookiePacket` to `Hello` after 3 consecutive retries without `Accept` |
+| `ReaperInterval` | `500 ms` | Shared timer interval (`0 .. uint.MaxValue - 1` ms; `TimeSpan.Zero` disables reaping & heartbeats) |
 | `IdleTimeout` | `15 s` | Disconnects silent peers (`TimeSpan.Zero` disables) |
 | `HeartbeatInterval` | `3 s` | Automatic ping cadence (`TimeSpan.Zero` disables) |
 | `SocketReceiveBufferBytes` | `1,048,576` (`1 MiB`) | OS `SO_RCVBUF` for server and client UDP sockets |
 | `SocketSendBufferBytes` | `1,048,576` (`1 MiB`) | OS `SO_SNDBUF` for server and client UDP sockets |
-| `DontFragment` | `false` | Optional IPv4 DF bit (`Socket.DontFragment`) for Path MTU enforcement (ignored on IPv6 sockets) |
+| `DontFragment` | `false` | Optional IPv4-only DF bit (`Socket.DontFragment`) for Path MTU enforcement (ignored on IPv6 sockets, including dual-mode `IPv6Any` listeners) |
 
 ### `UdpListenerOptions`
 

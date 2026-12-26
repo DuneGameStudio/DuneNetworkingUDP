@@ -8,8 +8,7 @@ internal sealed class DatagramSlot
     private readonly int _offset;
     private readonly int _capacity;
     private readonly DatagramSlabPool _pool;
-    private uint _token;
-    private int _released;
+    private long _leaseState; // [32b Token | 31b unused | 1b ReleasedBit]
 
     internal DatagramSlot(byte[] buffer, int offset, int capacity, int sliceIndex, DatagramSlabPool pool)
     {
@@ -18,7 +17,7 @@ internal sealed class DatagramSlot
         _capacity = capacity;
         SliceIndex = sliceIndex;
         _pool = pool;
-        _released = 1;
+        _leaseState = 1L;
     }
 
     internal int SliceIndex { get; }
@@ -35,43 +34,72 @@ internal sealed class DatagramSlot
 
     internal uint Acquire()
     {
-        Debug.Assert(Volatile.Read(ref _released) == 1, "Attempted to acquire a DatagramSlot that is still leased.");
-        _token++;
-        if (_token == 0)
+        while (true)
         {
-            _token = 1;
+            long current = Volatile.Read(ref _leaseState);
+            if ((current & 1L) == 0L)
+            {
+                Debug.Assert(false, "Attempted to acquire a DatagramSlot that is still leased.");
+                return 0;
+            }
+
+            uint nextToken = unchecked((uint)(current >> 32) + 1U);
+            if (nextToken == 0U)
+            {
+                nextToken = 1U;
+            }
+
+            long nextState = (long)nextToken << 32; // ReleasedBit = 0
+            if (Interlocked.CompareExchange(ref _leaseState, nextState, current) == current)
+            {
+                return nextToken;
+            }
+        }
+    }
+
+    internal bool TryRelease(uint expectedToken)
+    {
+        if (expectedToken == 0)
+        {
+            return false;
         }
 
-        Volatile.Write(ref _released, 0);
-        return _token;
+        long expectedState = (long)expectedToken << 32; // ReleasedBit = 0
+        long releasedState = expectedState | 1L;
+        if (Interlocked.CompareExchange(ref _leaseState, releasedState, expectedState) != expectedState)
+        {
+            return false;
+        }
+
+        _pool.Return(this);
+        return true;
     }
 
     internal void Release(uint expectedToken)
     {
-        uint currentToken = Volatile.Read(ref _token);
-        if (expectedToken == 0 || expectedToken != currentToken)
+        if (!TryRelease(expectedToken))
         {
-            Debug.Fail("Stale or invalid DatagramSlot release token.");
-            return;
+            Debug.Fail("Stale, invalid, or double DatagramSlot release detected.");
         }
-
-        if (Interlocked.CompareExchange(ref _released, 1, 0) != 0)
-        {
-            Debug.Fail("Double-release detected for DatagramSlot.");
-            return;
-        }
-
-        _pool.Return(this);
     }
 
     internal void ReleaseDirect()
     {
-        if (Interlocked.CompareExchange(ref _released, 1, 0) != 0)
+        while (true)
         {
-            Debug.Fail("Double-release detected for DatagramSlot.");
-            return;
-        }
+            long current = Volatile.Read(ref _leaseState);
+            if ((current & 1L) != 0L)
+            {
+                Debug.Fail("Double-release detected for DatagramSlot.");
+                return;
+            }
 
-        _pool.Return(this);
+            long releasedState = current | 1L;
+            if (Interlocked.CompareExchange(ref _leaseState, releasedState, current) == current)
+            {
+                _pool.Return(this);
+                return;
+            }
+        }
     }
 }

@@ -269,6 +269,7 @@ internal sealed class UdpClientDialer
         uint activeGen = 0;
 
         byte[]? cookiePacket = null;
+        int cookieRetries = 0;
         long retryIntervalMs = Math.Max(20L, (long)_options.HandshakeRetryInterval.TotalMilliseconds);
         long deadlineTicks = Environment.TickCount64 + Math.Max(1L, (long)connectTimeout.TotalMilliseconds);
         long nextRetryTicks = 0;
@@ -290,7 +291,17 @@ internal sealed class UdpClientDialer
                     {
                         if (cookiePacket is not null)
                         {
-                            UdpSocketFactory.TrySendDatagram(socket, cookiePacket, targetAddress);
+                            if (cookieRetries >= 3)
+                            {
+                                cookiePacket = null;
+                                cookieRetries = 0;
+                                SendHello(socket, targetAddress, clientNonce, clientMaxPayload);
+                            }
+                            else
+                            {
+                                UdpSocketFactory.TrySendDatagram(socket, cookiePacket, targetAddress);
+                                cookieRetries++;
+                            }
                         }
                         else
                         {
@@ -388,6 +399,7 @@ internal sealed class UdpClientDialer
                         negotiatedMaxPayload <= clientMaxPayload)
                     {
                         cookiePacket = new byte[UdpHeaderCodec.CookiePacketSize];
+                        cookieRetries = 0;
                         UdpHeaderCodec.WriteCookiePacket(
                             cookiePacket,
                             UdpPacketType.HelloWithCookie,
@@ -415,7 +427,8 @@ internal sealed class UdpClientDialer
                             nowTicks,
                             _sessions,
                             _callbacks,
-                            beforeOnConnected: null);
+                            beforeOnConnected: null,
+                            insertIntoMap: false);
 
                         activeSessionId = sessionId;
                         activeGen = handle.Generation;
@@ -458,6 +471,7 @@ internal sealed class UdpClientDialer
                         {
                             if (!_slabPool.TryRent(out deliverySlot, out deliveryToken) || deliverySlot is null)
                             {
+                                _host.RecordPoolExhaustedDrop();
                                 break;
                             }
 

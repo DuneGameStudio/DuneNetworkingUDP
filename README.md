@@ -41,7 +41,7 @@ It intentionally imposes **no threading model, no packet format, no serializatio
 
 ### 1. Implement `IUdpTransportCallbacks`
 
-`OnConnected`, `OnFrame`, and `OnDisconnected` are delivered strictly sequentially per session. Always call `lease.Dispose()` exactly once — either inline or after passing `UdpFrameLease` to your own thread/queue.
+`OnConnected`, `OnFrame`, and `OnDisconnected` are delivered strictly sequentially per session. Implement optional `TryAuthenticateFrame` (default interface method returning `true`) to authenticate/decrypt inbound payloads in place *before* replay-window state, address migration, or idle timestamps commit. Always call `lease.Dispose()` exactly once — either inline or after passing `UdpFrameLease` to your own thread/queue.
 
 ```csharp
 using System.Net;
@@ -79,7 +79,8 @@ await using var host = new UdpNetworkHost(new UdpNetworkHostOptions
     MaxConnections = 10_000,
     MaxDatagramBytes = 1_200,                // MTU-safe default (MaxPayloadBytes = 1,187)
     RequireHandshakeCookie = true,           // Stateless anti-amplification (false for 1-RTT LAN)
-    AllowAddressMigration = true,            // Roam seamlessly across Wi-Fi / cellular NAT
+    AllowAddressMigration = true,            // Server-only roaming across Wi-Fi / cellular NAT
+    AllowHeartbeatMigration = false,         // Keep false so unauthenticated 13 B heartbeats cannot migrate
     IdleTimeout = TimeSpan.FromSeconds(15),
     HeartbeatInterval = TimeSpan.FromSeconds(3),
 }, callbacks);

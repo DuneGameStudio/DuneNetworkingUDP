@@ -16,6 +16,9 @@ internal sealed class UdpSessionSlot
     private bool _open;
     private bool _inCallback;
     private bool _disconnectFired;
+    private int _disconnectPendingOps;
+    private Socket? _closingOwnedSocket;
+    private bool _mappedInTable;
     private UdpDisconnectReason _pendingDisconnectReason;
 
     private ulong _sessionId;
@@ -265,7 +268,8 @@ internal sealed class UdpSessionSlot
         long nowTicks,
         UdpSessionTable table,
         IUdpTransportCallbacks callbacks,
-        Action<UdpConnectionHandle, ulong, ushort, Socket, SocketAddress>? beforeOnConnected)
+        Action<UdpConnectionHandle, ulong, ushort, Socket, SocketAddress>? beforeOnConnected,
+        bool insertIntoMap = true)
     {
         using (_callbackGate.EnterScope())
         {
@@ -284,6 +288,9 @@ internal sealed class UdpSessionSlot
                     _open = true;
                     _inCallback = true;
                     _disconnectFired = false;
+                    _disconnectPendingOps = 0;
+                    _closingOwnedSocket = null;
+                    _mappedInTable = insertIntoMap;
                     _pendingDisconnectReason = UdpDisconnectReason.None;
                     _sessionId = sessionId;
                     _negotiatedMaxPayload = negotiatedMaxPayload;
@@ -301,7 +308,10 @@ internal sealed class UdpSessionSlot
                 }
             }
 
-            table.InsertMapping(sessionId, SlotIndex, gen);
+            if (insertIntoMap)
+            {
+                table.InsertMapping(sessionId, SlotIndex, gen);
+            }
 
             var handle = new UdpConnectionHandle(SlotIndex, gen);
             beforeOnConnected?.Invoke(handle, sessionId, negotiatedMaxPayload, socket, remoteAddress);
@@ -343,6 +353,8 @@ internal sealed class UdpSessionSlot
         using (_callbackGate.EnterScope())
         {
             EndPoint? remoteEndPoint;
+            ReplayWindow64 nextWindow;
+            bool sameAddress;
             using (_stateLock.EnterScope())
             {
                 if (_generation != expectedGeneration || !_open)
@@ -356,51 +368,74 @@ internal sealed class UdpSessionSlot
                 }
 
                 SocketAddress? currentAddr = _remoteAddress;
-                bool sameAddress = currentAddr is not null && AddressesEqual(currentAddr, receiveAddress);
+                sameAddress = currentAddr is not null && AddressesEqual(currentAddr, receiveAddress);
                 if (!sameAddress && !allowAddressMigration)
                 {
                     return false;
                 }
 
+                nextWindow = _replayWindow;
                 bool accepted = mode == UdpDeliveryMode.UnreliableSequenced
-                    ? _replayWindow.TryAcceptSequenced(seq)
-                    : _replayWindow.TryAcceptUnreliable(seq);
+                    ? nextWindow.TryAcceptSequenced(seq)
+                    : nextWindow.TryAcceptUnreliable(seq);
 
                 if (!accepted)
                 {
                     return false;
                 }
 
-                if (!sameAddress)
-                {
-                    SocketAddress migrated = CloneSocketAddress(receiveAddress);
-                    EndPoint migratedEp = endPointFactory(migrated);
-                    Volatile.Write(ref _remoteAddress, migrated);
-                    Volatile.Write(ref _boundSocket, receiveSocket);
-                    _cachedRemoteEndPoint = migratedEp;
-                }
-                else if (!ReferenceEquals(_boundSocket, receiveSocket))
-                {
-                    Volatile.Write(ref _boundSocket, receiveSocket);
-                }
-
-                Volatile.Write(ref _lastRecvTicks, nowTicks);
                 _inCallback = true;
                 remoteEndPoint = _cachedRemoteEndPoint;
             }
 
-            var lease = new UdpFrameLease(slot, slotToken, UdpHeaderCodec.HeaderSize, payloadLength);
-            var ctx = new UdpConnectionContext(this, new UdpConnectionHandle(SlotIndex, expectedGeneration), remoteEndPoint);
+            var handle = new UdpConnectionHandle(SlotIndex, expectedGeneration);
+            var preAuthCtx = new UdpConnectionContext(this, handle, remoteEndPoint);
+            EndPoint? deliveryEndPoint = remoteEndPoint;
             try
             {
+                Span<byte> payloadSpan = slot.GetSpan(UdpHeaderCodec.HeaderSize, payloadLength);
+                bool authenticated = callbacks.TryAuthenticateFrame(preAuthCtx, payloadSpan, mode, out int authenticatedLength);
+                if (!authenticated || (uint)authenticatedLength > (uint)payloadLength)
+                {
+                    return false;
+                }
+
+                // Commit replay window, address migration, and idle timestamp only after authentication succeeds.
+                using (_stateLock.EnterScope())
+                {
+                    if (_generation != expectedGeneration || !_open)
+                    {
+                        return false;
+                    }
+
+                    _replayWindow = nextWindow;
+
+                    if (!sameAddress)
+                    {
+                        SocketAddress migrated = CloneSocketAddress(receiveAddress);
+                        EndPoint migratedEp = endPointFactory(migrated);
+                        Volatile.Write(ref _remoteAddress, migrated);
+                        Volatile.Write(ref _boundSocket, receiveSocket);
+                        _cachedRemoteEndPoint = migratedEp;
+                        deliveryEndPoint = migratedEp;
+                    }
+                    else if (!ReferenceEquals(_boundSocket, receiveSocket))
+                    {
+                        Volatile.Write(ref _boundSocket, receiveSocket);
+                    }
+
+                    Volatile.Write(ref _lastRecvTicks, nowTicks);
+                }
+
+                var lease = new UdpFrameLease(slot, slotToken, UdpHeaderCodec.HeaderSize, authenticatedLength);
+                var ctx = new UdpConnectionContext(this, handle, deliveryEndPoint);
                 callbacks.OnFrame(ctx, lease, mode);
+                return true;
             }
             finally
             {
                 FinishCallbackAndMaybeDisconnect(expectedGeneration, table, callbacks);
             }
-
-            return true;
         }
     }
 
@@ -489,6 +524,8 @@ internal sealed class UdpSessionSlot
         Socket? socket;
         SocketAddress? remoteAddress;
         bool fireHere;
+        bool removeFromMap;
+        bool shouldSendPacket;
 
         using (_stateLock.EnterScope())
         {
@@ -504,6 +541,19 @@ internal sealed class UdpSessionSlot
             sessionId = _sessionId;
             socket = _boundSocket;
             remoteAddress = _remoteAddress;
+            removeFromMap = _mappedInTable;
+            _mappedInTable = false;
+
+            shouldSendPacket =
+                sendDisconnectPacket is not null &&
+                reason != UdpDisconnectReason.RemoteClosed &&
+                socket is not null &&
+                remoteAddress is not null &&
+                sessionId != 0;
+
+            _closingOwnedSocket = _ownsSocket ? socket : null;
+            _disconnectPendingOps = shouldSendPacket ? 2 : 1;
+
             fireHere = !_inCallback && !_disconnectFired;
             if (fireHere)
             {
@@ -511,15 +561,21 @@ internal sealed class UdpSessionSlot
             }
         }
 
-        table.RemoveMapping(sessionId, SlotIndex, expectedGeneration);
-
-        if (sendDisconnectPacket is not null &&
-            reason != UdpDisconnectReason.RemoteClosed &&
-            socket is not null &&
-            remoteAddress is not null &&
-            sessionId != 0)
+        if (removeFromMap)
         {
-            sendDisconnectPacket(sessionId, socket, remoteAddress, reason);
+            table.RemoveMapping(sessionId, SlotIndex, expectedGeneration);
+        }
+
+        if (shouldSendPacket)
+        {
+            try
+            {
+                sendDisconnectPacket!(sessionId, socket!, remoteAddress!, reason);
+            }
+            finally
+            {
+                CompleteDisconnectOp(expectedGeneration, table);
+            }
         }
 
         if (fireHere)
@@ -569,38 +625,64 @@ internal sealed class UdpSessionSlot
         IUdpTransportCallbacks callbacks)
     {
         EndPoint? ep;
-        Socket? socketToClose;
         using (_stateLock.EnterScope())
         {
             ep = _cachedRemoteEndPoint;
-            socketToClose = _ownsSocket ? _boundSocket : null;
         }
 
         var ctx = new UdpConnectionContext(this, new UdpConnectionHandle(SlotIndex, expectedGeneration), ep);
-        callbacks.OnDisconnected(ctx, reason);
+        try
+        {
+            callbacks.OnDisconnected(ctx, reason);
+        }
+        finally
+        {
+            CompleteDisconnectOp(expectedGeneration, table);
+        }
+    }
+
+    private void CompleteDisconnectOp(uint expectedGeneration, UdpSessionTable table)
+    {
+        Socket? socketToClose = null;
+        bool shouldRecycle = false;
 
         using (_stateLock.EnterScope())
         {
-            _tag = null;
-            _sessionId = 0;
-            _negotiatedMaxPayload = 0;
-            _boundSocket = null;
-            _remoteAddress = null;
-            _cachedRemoteEndPoint = null;
-            _ownsSocket = false;
-            _replayWindow.Reset();
-            uint nextGen = _generation + 1;
-            if (nextGen == 0)
+            if (_generation != expectedGeneration)
             {
-                nextGen = 1;
+                return;
             }
 
-            _generation = nextGen;
-            Volatile.Write(ref _stateWord, (long)nextGen << 32);
+            if (--_disconnectPendingOps == 0)
+            {
+                socketToClose = _closingOwnedSocket;
+                _closingOwnedSocket = null;
+                _tag = null;
+                _sessionId = 0;
+                _negotiatedMaxPayload = 0;
+                _boundSocket = null;
+                _remoteAddress = null;
+                _cachedRemoteEndPoint = null;
+                _ownsSocket = false;
+                _mappedInTable = false;
+                _replayWindow.Reset();
+                uint nextGen = _generation + 1;
+                if (nextGen == 0)
+                {
+                    nextGen = 1;
+                }
+
+                _generation = nextGen;
+                Volatile.Write(ref _stateWord, (long)nextGen << 32);
+                shouldRecycle = true;
+            }
         }
 
-        socketToClose?.Dispose();
-        table.RecycleSlot(SlotIndex);
+        if (shouldRecycle)
+        {
+            socketToClose?.Dispose();
+            table.RecycleSlot(SlotIndex);
+        }
     }
 
     internal static bool AddressesEqual(SocketAddress a, SocketAddress b)

@@ -8,9 +8,10 @@ A practical handbook for choosing `UdpNetworkHostOptions`, `UdpListenerOptions`,
 | :--- | :--- | :--- | :--- | :--- |
 | **`UdpDeliveryMode`** | `UnreliableSequenced` *(snapshots/aim)*; `Unreliable` *(independent events)* | `UnreliableSequenced` *(entity transforms)* | `Unreliable` *(audio frames with own jitter buffer)* or `UnreliableSequenced` | `UnreliableSequenced` or `Unreliable` |
 | **`MaxDatagramBytes`** | `1,200` *(MTU-safe; `1,187 B` payload)* | `1,200` | `512`–`1,200` | `1,200`–`1,472` *(or up to `8,000` on jumbo LAN)* |
-| **`DontFragment`** | `true` *(IPv4 Path MTU safety)* | `true` or `false` | `false` | `false` |
+| **`DontFragment`** | `true` *(IPv4-only; ignored on IPv6/dual-mode)* | `true` or `false` | `false` | `false` |
 | **`RequireHandshakeCookie`** | `true` *(anti-amplification on public internet)* | `true` | `true` | `false` *(fast 1-RTT LAN connect)* |
-| **`AllowAddressMigration`** | `true` *(seamless Wi-Fi ↔ 4G/5G roaming)* | `true` | `true` | `false` *(pin static LAN endpoints)* |
+| **`AllowAddressMigration`** *(server-only)* | `true` *(seamless Wi-Fi ↔ 4G/5G roaming)* | `true` | `true` | `false` *(pin static LAN endpoints)* |
+| **`AllowHeartbeatMigration`** *(server-only)* | `false` *(unauthenticated heartbeats never migrate)* | `false` | `false` | `false` |
 | **`ReusePortSockets`** *(Linux)* | `Math.Clamp(cores, 2, 8)` | `Math.Clamp(cores, 2, 8)` | `2`–`4` | `2`–`4` |
 | **`IdleTimeout`** | `10`–`15 s` | `15`–`30 s` | `10`–`15 s` | `10`–`30 s` *(or `Zero`)* |
 | **`HeartbeatInterval`** | `2`–`3 s` *(keeps mobile NAT pinholes open)* | `3`–`5 s` | `3 s` | `5 s` *(or `Zero`)* |
@@ -24,7 +25,7 @@ A practical handbook for choosing `UdpNetworkHostOptions`, `UdpListenerOptions`,
 - Standard Ethernet MTU is `1,500 B`, PPPoE is `1,492 B`, and IPv6/VPN/mobile LTE/5G minimum MTU is `1,280 B`.
 - After IPv6 (`40 B`) + UDP (`8 B`) + optional tunnel/VPN overhead (`~32 B`), **`1,200 B`** UDP datagrams (`1,187 B` user payload after `DuneNetworkingUDP`'s 13-byte header) travel across the global internet with **zero IP fragmentation**.
 - **Never fragment UDP over the public internet:** If a datagram fragments into 2 IP packets, losing *either* fragment drops the entire datagram (doubling effective packet loss) and many home/carrier NATs drop non-initial UDP fragments outright.
-- Set `DontFragment = true` on IPv4 servers if you want oversized datagrams to fail immediately (`UdpSendStatus.TooLarge`) rather than silently fragmenting.
+- Set `DontFragment = true` on IPv4-only sockets (`AddressFamily.InterNetwork`) if you want oversized datagrams to fail immediately (`UdpSendStatus.TooLarge`) rather than silently fragmenting. Note that `DontFragment` is ignored on IPv6 sockets — including dual-mode `IPAddress.IPv6Any` listeners.
 
 ### 2. Picking `UnreliableSequenced` vs `Unreliable`
 - **`UdpDeliveryMode.UnreliableSequenced` (default):** Strictly forward-moving. If packet `#42` arrives before `#41`, `#41` is dropped in O(1) before touching your callback. Ideal for **player inputs, world snapshots, positions, aim angles, and health/HUD updates** where stale data is worse than useless.
@@ -35,10 +36,11 @@ A practical handbook for choosing `UdpNetworkHostOptions`, `UdpListenerOptions`,
 - Keep `RequireHandshakeCookie = true` (default) on any internet-facing server. Clients send a `>= 128 B` `Hello` and receive a `43 B` stateless HMAC-SHA256 `CookieChallenge` (`< 0.34×` amplification factor) while the server allocates **`0 B`** of session state until the client proves IP ownership.
 - Set `RequireHandshakeCookie = false` only on trusted private LANs or VPC links to save 1 RTT on connect.
 
-### 4. Address Migration Security Note (`AllowAddressMigration`)
-- Mobile devices and carrier-grade NATs routinely rebind UDP source ports mid-session. With `AllowAddressMigration = true`, a valid `Data*` datagram (passing `NegotiatedMaxPayload` and `ReplayWindow64` checks) or valid `Heartbeat` (`Seq ∈ {0, 1}`) seamlessly updates the peer's endpoint without dropping the session.
+### 4. Address Migration Security Note (`AllowAddressMigration`, `AllowHeartbeatMigration`, `TryAuthenticateFrame`)
+- Mobile devices and carrier-grade NATs routinely rebind UDP source ports mid-session. Address migration is **server-only** (client sessions stay pinned to their dialed endpoint). With `AllowAddressMigration = true`, a valid `Data*` datagram (passing `NegotiatedMaxPayload`, `ReplayWindow64`, and optional `TryAuthenticateFrame` checks) seamlessly updates the peer's endpoint without dropping the session.
+- Unauthenticated `Heartbeat` packets (`13 B`, `Seq ∈ {0, 1}`) do **not** migrate by default (`AllowHeartbeatMigration = false`).
 - `Disconnect` (`0x08`) **never** migrates and always requires the session's current peer address.
-- Because transport-level migration relies on secrecy of the 64-bit `SessionId` + replay checks, set `AllowAddressMigration = false` on deployments exposed to on-path observers where strict source-IP pinning is required (or pair with upper-layer AEAD payload authentication).
+- Because transport-level migration without upper-layer crypto relies on secrecy of the 64-bit `SessionId` + replay checks, implement `IUdpTransportCallbacks.TryAuthenticateFrame` for in-place AEAD authentication **before** replay-window, migration, or idle-timeout state commits — or set `AllowAddressMigration = false` where strict source-IP pinning is required.
 
 ### 5. Linux `SO_REUSEPORT` & Kernel Socket Buffers
 - On Linux, setting `UdpListenerOptions.ReusePortSockets = 2..8` binds multiple UDP sockets to the same port with one persistent `ReceiveFromAsync` loop each, letting the Linux kernel hash incoming `(srcIP, srcPort, dstIP, dstPort)` tuples across CPU cores cleanly.
@@ -48,7 +50,7 @@ A practical handbook for choosing `UdpNetworkHostOptions`, `UdpListenerOptions`,
   # Recommended for high-rate UDP game servers (e.g. 16 MiB):
   # sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
   ```
-- Remember that `UdpFrameLease` owns a pinned POH slab slot from `DatagramSlabPool` until `lease.Dispose()` is called — dispose leases promptly (or size `MaxDatagramSlots` for your max in-flight queue depth). For single-connection clients (`MaxConnections = 1`), the default `MaxDatagramSlots` (`32` slots ≈ `38 KiB`) keeps per-client RAM tiny.
+- Remember that `UdpFrameLease` owns a pinned POH slab slot from `DatagramSlabPool` until `lease.Dispose()` is called — dispose leases promptly (or size `MaxDatagramSlots` for your max in-flight queue depth). Monitor `host.PoolExhaustedDrops` or hook `UdpNetworkHostOptions.OnDatagramPoolExhausted` to detect inbound drops under pool saturation. For single-connection clients (`MaxConnections = 1`), the default `MaxDatagramSlots` (`32` slots ≈ `38 KiB`) keeps per-client RAM tiny.
 
 ### 6. Handling Application-Critical Messages Over UDP
 `DuneNetworkingUDP` intentionally has no retransmission queue or Head-of-Line blocking. For rare one-off control actions over lossy links (such as a session login/join request), simply make the handler idempotent and retry from your application loop if no reply arrives within a short timeout.

@@ -33,6 +33,7 @@ public sealed class UdpNetworkHost : IAsyncDisposable
     private TaskCompletionSource? _listenerStartsDrainedTcs;
     private Task? _shutdownCoreTask;
     private int _shuttingDown;
+    private long _poolExhaustedDrops;
 
     /// <summary>
     /// Creates a new <see cref="UdpNetworkHost"/> with the supplied configuration and callback sink.
@@ -60,6 +61,15 @@ public sealed class UdpNetworkHost : IAsyncDisposable
 
     /// <summary>Gets the host's configured maximum payload size in bytes per datagram.</summary>
     public int MaxPayloadBytes => _options.MaxPayloadBytes;
+
+    /// <summary>Gets the number of inbound data datagrams dropped due to datagram slab pool exhaustion.</summary>
+    public long PoolExhaustedDrops => Volatile.Read(ref _poolExhaustedDrops);
+
+    internal void RecordPoolExhaustedDrop()
+    {
+        Interlocked.Increment(ref _poolExhaustedDrops);
+        _options.OnDatagramPoolExhausted?.Invoke();
+    }
 
     internal CancellationToken ShutdownToken => _shutdownCts.Token;
 

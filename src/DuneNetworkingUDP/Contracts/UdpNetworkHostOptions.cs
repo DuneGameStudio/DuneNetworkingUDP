@@ -45,10 +45,22 @@ public sealed class UdpNetworkHostOptions
     public TimeSpan CookieRotationInterval { get; init; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// Gets or sets a value indicating whether active sessions seamlessly migrate to a new source IP/port
-    /// when receiving valid data or heartbeat packets carrying their active SessionId.
+    /// Gets or sets a value indicating whether active server sessions seamlessly migrate to a new source IP/port
+    /// when receiving valid data packets carrying their active SessionId. Client sessions remain pinned to their dialed endpoint.
     /// </summary>
     public bool AllowAddressMigration { get; init; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether unauthenticated Heartbeat packets (13 B) may trigger peer address migration
+    /// on server sessions. Defaults to <see langword="false"/>.
+    /// </summary>
+    public bool AllowHeartbeatMigration { get; init; }
+
+    /// <summary>
+    /// Gets or sets an optional callback invoked when an inbound data datagram is dropped due to datagram slab pool exhaustion.
+    /// Keep implementations fast and non-blocking.
+    /// </summary>
+    public Action? OnDatagramPoolExhausted { get; init; }
 
     /// <summary>Gets or sets the retry interval for client Hello / HelloWithCookie datagrams (minimum 20 ms).</summary>
     public TimeSpan HandshakeRetryInterval { get; init; } = TimeSpan.FromMilliseconds(250);
@@ -120,9 +132,12 @@ public sealed class UdpNetworkHostOptions
             throw new ArgumentOutOfRangeException(nameof(HandshakeRetryInterval), HandshakeRetryInterval, "HandshakeRetryInterval must be at least 20 ms.");
         }
 
-        if (ReaperInterval < TimeSpan.Zero)
+        if (ReaperInterval < TimeSpan.Zero || ReaperInterval.TotalMilliseconds > uint.MaxValue - 1)
         {
-            throw new ArgumentOutOfRangeException(nameof(ReaperInterval), ReaperInterval, "ReaperInterval cannot be negative.");
+            throw new ArgumentOutOfRangeException(
+                nameof(ReaperInterval),
+                ReaperInterval,
+                $"ReaperInterval must be between TimeSpan.Zero and {uint.MaxValue - 1} ms.");
         }
 
         if (IdleTimeout < TimeSpan.Zero)
@@ -154,6 +169,8 @@ public sealed class UdpNetworkHostOptions
             RequireHandshakeCookie: RequireHandshakeCookie,
             CookieRotationMs: (long)CookieRotationInterval.TotalMilliseconds,
             AllowAddressMigration: AllowAddressMigration,
+            AllowHeartbeatMigration: AllowHeartbeatMigration,
+            OnDatagramPoolExhausted: OnDatagramPoolExhausted,
             HandshakeRetryInterval: HandshakeRetryInterval,
             ReaperInterval: ReaperInterval,
             IdleTimeoutMs: IdleTimeout == TimeSpan.Zero ? 0L : Math.Max(1L, (long)IdleTimeout.TotalMilliseconds),
@@ -173,6 +190,8 @@ internal readonly record struct ResolvedUdpOptions(
     bool RequireHandshakeCookie,
     long CookieRotationMs,
     bool AllowAddressMigration,
+    bool AllowHeartbeatMigration,
+    Action? OnDatagramPoolExhausted,
     TimeSpan HandshakeRetryInterval,
     TimeSpan ReaperInterval,
     long IdleTimeoutMs,
